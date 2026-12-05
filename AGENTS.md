@@ -630,7 +630,7 @@ lab to the scripts — and record the surprise below as a gotcha.
      `argument-specs` workflow. Each such job must be success, or skipped
      (`version-bump` runs on pull requests only), and each run that holds
      one must have concluded success. `domain-lab` holds no required check,
-     so its runs, red or green, don't count.
+     so its runs, red, green or still running, don't count.
 
   Any error, missing run or red run fails the job with the reason as an
   `::error::`, and nothing is published. The `release` job then checks out,
@@ -1211,8 +1211,8 @@ ansible-galaxy collection build --force
   manual run finds main's CI still running, the gate waits up to 20 minutes,
   then fails; the release run after that CI run publishes it. The run after
   `ansible-test` waits the same way while `argument-specs` is still running,
-  though it usually finishes first: the slowest of their last 20 push runs
-  on main took 70 s, against `ansible-test`'s 194 s.
+  though `argument-specs` usually finishes first: its slowest of the last 20
+  push runs on main took 70 s, `ansible-test`'s 194 s.
 - **A red `argument-specs` push run on main stops the release too.** Before
   the gate, a release started on `ansible-test`'s run alone, and the weekly
   and manual runs checked nothing. Now the gate refuses the commit
