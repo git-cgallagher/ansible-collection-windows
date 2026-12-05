@@ -430,7 +430,9 @@ third-party box download. Promote its jobs, `molecule (gpo_backup)`,
 `molecule (wsfc_fileserver)`, `molecule (mssql_prereqs)`,
 `molecule (gpo_cross_domain)` and `molecule (mssql)`, after four
 consecutive green weekly runs each, and replace the path filter with a job that always reports and skips the lab
-when nothing relevant changed.
+when nothing relevant changed. `release.yml`'s gate then waits for the lab
+after every merge, so raise its wait in the same change (Gotchas: a new
+required check must run on push to main).
 
 When the lab disagrees with the scripts, fix the scripts — don't bend the
 lab to the scripts — and record the surprise below as a gotcha.
@@ -440,7 +442,8 @@ lab to the scripts — and record the surprise below as a gotcha.
 - **Every CI job sets `timeout-minutes`** (2026-11-01): GitHub's default is 6
   hours, and a stalled install would hold the runner that long. The quick jobs
   get 15 minutes, several times their slowest green run; `domain-lab` keeps 120
-  with step limits. A new job needs one too.
+  with step limits. A new job needs one too. `release.yml`'s `gate` job has
+  30: it takes seconds, but may wait up to 20 minutes for main's CI (below).
 - PowerShell lives in `roles/*/files/*.ps1`, executed via
   `ansible.windows.win_powershell` with `parameters:`, or in a module under
   `plugins/modules/` (see the module bullets below); either way it must stay
@@ -605,10 +608,43 @@ lab to the scripts — and record the surprise below as a gotcha.
 - Release flow mirrors `ansible-collection-isc`: every merge that changes
   shipped files must bump `galaxy.yml` + add a `CHANGELOG.md` entry
   (CI-enforced). After the merge's green `ansible-test` run on main,
-  `release.yml` publishes that version to Galaxy and tags `v<version>` with
+  `release.yml` checks the merge's CI on main (the release gate, next
+  bullet), then publishes that version to Galaxy and tags `v<version>` with
   a GitHub release; it also runs weekly as a self-heal and on demand.
   `GALAXY_API_KEY` lives in the main-only `galaxy` environment. **Merge one
   PR at a time** and let its release run finish first (see Gotchas).
+- **Only a commit that passed CI on main is published** (release gate,
+  2026-12-04). Every `release.yml` run, whatever its trigger, starts with the
+  `gate` job, which runs `.github/ci/ci-green.sh` before the release job checks
+  anything out:
+  1. It fixes one commit: the CI run's `head_sha` after `ansible-test`, or
+     main's head, resolved once, for the weekly and manual runs. Those take no
+     SHA, so no caller picks the commit.
+  2. It requires that commit on main (`compare/<sha>...main` is `identical` or
+     `ahead`).
+  3. Every check main's rulesets require must be a job in that commit's
+     **push** runs on main in this repository. There are 9, in two
+     workflows: eight `ansible-test` jobs (`version-bump`, `lint`,
+     `powershell`, `hygiene` and `sanity (stable-2.18)` to
+     `sanity (stable-2.21)`) and `argument-specs`, the only job of the
+     `argument-specs` workflow. Each such job must be success, or skipped
+     (`version-bump` runs on pull requests only), and each run that holds
+     one must have concluded success. `domain-lab` holds no required check,
+     so its runs, red, green or still running, don't count.
+
+  Any error, missing run or red run fails the job with the reason as an
+  `::error::`, and nothing is published. The `release` job then checks out,
+  publishes and tags exactly the commit the gate printed, and checks the
+  checkout against it. The gate job has no environment or secret. Its token
+  is `contents: read` plus `actions: read` (to list the runs); the release
+  job's is unchanged. The gate script comes from the same commit as the
+  running workflow file (`github.sha`), never from the CI run's `head_sha`
+  once main has moved on. After a merge, and on every weekly or manual run
+  from main, that is main's head, which is also the commit the gate judges.
+  `.github/ci/ci-green-test.sh` tests the gate offline, including the exact
+  command line the gate step passes on each trigger (`step_args` in the
+  suite: change it whenever that step's flags change), and CI's `lint` job
+  runs it.
 - **Modules** live in `plugins/modules/<area>_<name>.ps1`, documented in a
   YAML sidecar next to each (`<area>_<name>.yml` with `DOCUMENTATION`,
   `EXAMPLES` and `RETURN`), with shared code in
@@ -799,6 +835,16 @@ docker run --rm -v "$PWD:/work" -v "$P:/pslint:ro" --entrypoint pwsh quay.io/ans
 
 # build the tarball
 ansible-galaxy collection build --force
+
+# the release gate (release.yml's gate job). Offline tests, with a fake gh (needs jq):
+.github/ci/ci-green-test.sh
+# live and read-only, with your gh login: prints the commit a weekly or manual
+# run would publish, or fails with the reason
+.github/ci/ci-green.sh --repo git-cgallagher/ansible-collection-windows --ref refs/heads/main --event schedule
+# what the run after CI does for a given commit
+.github/ci/ci-green.sh --repo git-cgallagher/ansible-collection-windows --ref refs/heads/main \
+  --event workflow_run --sha <40-character sha> --run-event push --run-head-branch main \
+  --run-head-repo git-cgallagher/ansible-collection-windows --run-conclusion success
 ```
 
 ## ⚠️ Gotchas
@@ -1157,6 +1203,60 @@ ansible-galaxy collection build --force
   `release.yml` finds the version on Galaxy and its `v<version>` release
   already made, publishes nothing and still ends green (PR #72, after PR #73
   took 0.23.0, 2026-11-16).
+- **The release gate counts only push runs on main.** A pull request's CI
+  doesn't count. A PR head that came in by merge commit is on main, but its
+  only runs are pull_request runs, so the gate refuses it; the merge commit's
+  own push run is what counts. Manual runs publish main's head only, and a
+  manual run started on any other branch fails at the gate. When a weekly or
+  manual run finds main's CI still running, the gate waits up to 20 minutes,
+  then fails; the release run after that CI run publishes it. The run after
+  `ansible-test` waits the same way while `argument-specs` is still running,
+  though `argument-specs` usually finishes first: its slowest of the last 20
+  push runs on main took 70 s, `ansible-test`'s 194 s.
+- **A red `argument-specs` push run on main stops the release too.** Before
+  the gate, a release started on `ansible-test`'s run alone, and the weekly
+  and manual runs checked nothing. Now the gate refuses the commit
+  ("workflow 'argument-specs' concluded failure") and nothing is published.
+  If the failure was a flake, re-run the failed job on main: once that run
+  is green, the weekly run (or a manual run from main) publishes main's head.
+  Otherwise merge a fix. A fix that touches only `tests/` keeps the version,
+  and the release after it publishes that version; one that changes shipped
+  files needs the next version, so the version whose CI failed is skipped.
+- **A new required check must run on push to main**, or every release fails
+  at the gate with "is not a job in any push run". So no PR-only workflow and
+  no `paths:` filter for a workflow that holds a required check. A job that is
+  skipped on push, as `version-bump` is, is fine. The gate reads today's
+  rules, so add a check to the ruleset only once main's latest push run has
+  that job; until the next merge, weekly and manual runs fail otherwise.
+  Promoting `domain-lab`'s jobs (Maturity, above) needs more: the gate then
+  waits for the lab after every merge, and its push runs on main took 33 to
+  39 minutes in November 2026, past `--wait 1200` and the gate job's 30
+  minutes, so raise both in the same change. `domain-lab` also cancels a
+  superseded run on main (`cancel-in-progress`), which the gate counts as red.
+- **Main's push run is deleted after 90 days.** Since 2026-10-01 GitHub's
+  Actions retention covers workflow runs and checks too, and 90 days is the
+  most a public repository can keep (this one is set to 90). So about 90 days
+  after the last merge, the weekly run's gate fails every week with "no push
+  run on main" until something merges. Nothing is published, which is
+  correct, but the run is red. Any merge to main gives the gate a fresh run.
+- **A required check whose job was skipped on the push run counts as
+  passing.** That is GitHub's own rule for required checks: a job skipped by
+  its `if:` reports success. `version-bump` is skipped on push by design. So
+  a merged change that skips required jobs on push passes the gate too. Like
+  any merged change that weakens CI, catching it is code review's job, not
+  the gate's.
+- **While the gate waits, a third release trigger cancels the pending run.**
+  A release run holds the `galaxy-release` concurrency group from start to
+  finish, and the gate's wait (up to 20 minutes, `--wait 1200`) makes that
+  window longer. GitHub keeps one pending run per group (the default
+  `queue: single`), so a third trigger in that window cancels the pending run
+  and takes its place. Nothing wrong is published, and the next run heals it:
+  the run that took its place, or the weekly one, publishes main's head.
+- **CI-only PRs don't touch `README.md` or `CHANGELOG.md`.** Both ship in the
+  tarball, so `version-bump` would demand a release for them. It ignores only
+  `.github/`, `.config/`, `roles/*/molecule/`, `tests/`, `AGENTS.md`,
+  `.ansible-lint`, `.ansible-lint-ignore`, `.yamllint` and `.gitignore`. The
+  release gate went in that way: `.github/` and `AGENTS.md` only, no release.
 - **The VM comes from the `molecule-git-cgallagher` driver**
   (`git-cgallagher/ansible-collection-molecule`, which started as this lab's
   `create.yml`/`destroy.yml`; the lab moved onto it on 2026-11-01). The base
